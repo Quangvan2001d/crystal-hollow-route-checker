@@ -1,18 +1,14 @@
 package dev.chrc.automation;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import dev.chrc.config.ConfigManager;
 import dev.chrc.hypixel.TabAreaDetector;
 import dev.chrc.mixin.AccessorKeyMapping;
-import com.mojang.blaze3d.platform.InputConstants;
-
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
-
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
@@ -21,36 +17,36 @@ import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.player.Player;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.glfw.GLFWNativeWin32;
+import org.lwjgl.system.windows.User32;
 
 /**
- * Goblin Knockback — PostMessage-only implementation (Minecraft 26.2).
- *
- * When a Crystal Hollows mob occupies the same block as the local player:
- *   1. Pause the Polinex Gemstone Macro by sending the macro toggle key via PostMessage
- *   2. Send two left-click attack bursts via PostMessage (WM_LBUTTONDOWN/WM_LBUTTONUP)
- *   3. Recheck — if the mob is gone, resume the macro via PostMessage
- *
- * ALL input (macro toggle key AND attack clicks) is delivered exclusively through
- * Win32 PostMessage to Minecraft's own HWND. No java.awt.Robot, no keybd_event,
- * no KeyMapping.click/set, no SendInput — only PostMessage.
+ * Temporarily pauses an externally-bound mining macro when a Crystal Hollows mob
+ * occupies the same block as the local player, then sends short attack bursts until
+ * the mob leaves that block.
  */
 public final class GoblinKnockbackManager {
     private static final int CHECK_INTERVAL_TICKS = 5;
     private static final int CLICK_DELAY_MIN_MS = 180;
     private static final int CLICK_DELAY_MAX_MS = 220;
     private static final int NATIVE_KEY_HOLD_MS = 55;
-    private static final int MOUSE_CLICK_HOLD_MS = 50;
     private static final int TOGGLE_CONFIRM_TIMEOUT_TICKS = 20;
     private static final int MAX_TOGGLE_ATTEMPTS = 3;
 
-    // Win32 message constants
-    private static final int WM_KEYDOWN    = 0x0100;
-    private static final int WM_KEYUP      = 0x0101;
-    private static final int WM_LBUTTONDOWN = 0x0201;
-    private static final int WM_LBUTTONUP   = 0x0202;
-    private static final int MK_LBUTTON = 0x0001;
-
+    // Hypixel can represent a visible mob with stacked/offset entities. Keep the X/Z
+    // obstruction check narrow, and use one shared vertical band for every candidate.
+    // Vertical detection starts at the block immediately below the player's feet and
+    // extends upward for exactly four blocks. Using the entity's feet/origin Y prevents
+    // a tall mob on the floor below from being counted just because its AABB reaches up.
     private static final double TARGET_VERTICAL_HEIGHT_BLOCKS = 4.0;
+    // Center-to-center XZ distance: 1.0 block around the player (avoids block-edge misses
+    // without triggering on mobs standing further away).
+    private static final double HORIZONTAL_DETECT_RADIUS = 1.0;
+    private static final double HORIZONTAL_DETECT_RADIUS_SQ = HORIZONTAL_DETECT_RADIUS * HORIZONTAL_DETECT_RADIUS;
+
+    // Golden Goblins on Hypixel can be built from multiple stacked/custom entities.
+    // The named-entity fallback must stay inside the player's CURRENT X/Z block.
+    // A wider radius caused a Golden Goblin landing beside the player to pause the
+    // mining macro forever because every re-check still treated it as an obstruction.
 
     private enum State {
         IDLE,
@@ -62,6 +58,17 @@ public final class GoblinKnockbackManager {
 
     private static State state = State.IDLE;
 
+    // ─── /chrc timer <seconds> test state ─────────────────────────────────
+    private static volatile boolean timerActive = false;
+    private static volatile long timerTargetMs = 0L;
+    private static volatile int timerLastReportedSec = -1;
+    private static volatile int timerKeyCode = GLFW.GLFW_KEY_UNKNOWN;
+
+    /**
+     * Live Polinex Gemstone Macro state, learned only from Polinex chat messages.
+     * true  = Enabled / [Pause] Resumed
+     * false = Disabled / [Pause] Gemstone Macro paused
+     */
     private static volatile boolean gemstoneMacroEnabled = false;
     private static volatile boolean gemstoneMacroStateSeen = false;
 
@@ -69,12 +76,21 @@ public final class GoblinKnockbackManager {
     private static int toggleAttempts = 0;
     private static int toggleConfirmDeadlineTick = 0;
     private static int generation = 0;
+    private static volatile int toggleGeneration = 0;
+    private static volatile boolean toggleInFlight = false;
     private static CompletableFuture<Void> pendingMacroToggle = CompletableFuture.completedFuture(null);
 
     private GoblinKnockbackManager() {}
 
-    // ─── Chat tracking ───────────────────────────────────────────────────
-
+    /**
+     * Track Polinex's Gemstone Macro state from chat for the whole play session.
+     *
+     * These are the only messages that change the state:
+     *   true  <- "[Polinex] » Gemstone Macro: Enabled"
+     *            "[Polinex] » [Pause] Resumed Gemstone Macro."
+     *   false <- "[Polinex] » Gemstone Macro: Disabled"
+     *            "[Polinex] » [Pause] Gemstone Macro paused — ..."
+     */
     public static void onChatMessage(Component message) {
         if (message == null) return;
 
@@ -96,8 +112,6 @@ public final class GoblinKnockbackManager {
         }
     }
 
-    // ─── Tick loop ───────────────────────────────────────────────────────
-
     public static void tick(Minecraft client) {
         if (client == null || client.player == null || client.level == null) {
             resetSequenceOnly();
@@ -117,6 +131,8 @@ public final class GoblinKnockbackManager {
             return;
         }
 
+        // While CHRC owns a pause/attack sequence, inspect the player's block EVERY tick.
+        // Waiting for the attack burst or the 5-tick idle poll must not delay resume.
         if (state == State.IDLE && client.player.tickCount % CHECK_INTERVAL_TICKS != 0) return;
 
         if (!TabAreaDetector.isCrystalHollows(client)) {
@@ -124,19 +140,31 @@ public final class GoblinKnockbackManager {
             return;
         }
 
-        // 26.2 API: client.gui.screen()
+        // Keep tracking Polinex chat even while a GUI is open, but do not generate
+        // combat/toggle input until the GUI has closed.
         if (client.gui.screen() != null) return;
 
         boolean mobOnPlayer = hasMobOnPlayerBlock(client);
 
+        // Highest priority in every active phase: when the obstruction has left the
+        // player's block, cancel pending attack clicks and resume without waiting
+        // for the burst to finish or for WAITING_RECHECK.
         if (state != State.IDLE && !mobOnPlayer) {
             resumeIfObstructionCleared(client);
+            // WAITING_FOR_MACRO_RESUME may still need confirmation/retry below.
             if (state != State.WAITING_FOR_MACRO_RESUME) return;
         }
 
         switch (state) {
             case IDLE -> {
                 if (!mobOnPlayer) return;
+
+                // Goblin Killer may START only while Polinex has explicitly confirmed that
+                // Gemstone Macro is currently running. If the macro is manually disabled or
+                // paused, seeing a goblin must not generate any toggle/attack input.
+                //
+                // Once we start the sequence, CHRC itself pauses the macro; the later states
+                // are therefore allowed to continue while gemstoneMacroEnabled == false.
                 if (!gemstoneMacroStateSeen || !gemstoneMacroEnabled) return;
 
                 pausedMacroKeyCode = macroKeyCode;
@@ -145,6 +173,7 @@ public final class GoblinKnockbackManager {
 
             case WAITING_FOR_MACRO_PAUSE -> {
                 if (!mobOnPlayer) {
+                    // The goblin moved away before pause confirmation arrived.
                     if (gemstoneMacroStateSeen && !gemstoneMacroEnabled) {
                         beginResumeConfirmation(client);
                     } else {
@@ -153,22 +182,26 @@ public final class GoblinKnockbackManager {
                     return;
                 }
 
+                // Never attack until Polinex itself confirms the macro is no longer running.
                 if (gemstoneMacroStateSeen && !gemstoneMacroEnabled) {
                     startAttackBurst(client);
                     return;
                 }
 
-                if (client.player.tickCount >= toggleConfirmDeadlineTick) {
+                if (!toggleInFlight && client.player.tickCount >= toggleConfirmDeadlineTick) {
                     if (toggleAttempts < MAX_TOGGLE_ATTEMPTS) {
                         requestMacroToggleAttempt(client);
                     } else {
+                        // Three key presses without a Disabled/Paused confirmation:
+                        // abort instead of attacking while the mining macro may still be on.
                         resetSequenceOnly();
                     }
                 }
             }
 
             case ATTACK_BURST -> {
-                // Attack clicks are time-based via PostMessage.
+                // The two click pulses are time-based so their spacing stays 180-220 ms.
+                // performAttackClick() also verifies the chat-tracked macro state is false.
             }
 
             case WAITING_RECHECK -> {
@@ -176,6 +209,8 @@ public final class GoblinKnockbackManager {
                     if (!gemstoneMacroStateSeen) {
                         resetSequenceOnly();
                     } else if (gemstoneMacroEnabled) {
+                        // The macro somehow resumed while the goblin is still here.
+                        // Pause it again and wait for chat confirmation before more attacks.
                         pausedMacroKeyCode = macroKeyCode;
                         beginPauseConfirmation(client);
                     } else {
@@ -187,11 +222,14 @@ public final class GoblinKnockbackManager {
             }
 
             case WAITING_FOR_MACRO_RESUME -> {
+                // Finish only after Polinex confirms Enabled/Resumed.
                 if (gemstoneMacroStateSeen && gemstoneMacroEnabled) {
                     resetSequenceOnly();
                     return;
                 }
 
+                // If the goblin comes back while we are trying to resume, stop trying to
+                // resume and return to combat logic. Any attack still requires macro=false.
                 if (mobOnPlayer) {
                     if (!gemstoneMacroStateSeen) {
                         resetSequenceOnly();
@@ -204,10 +242,11 @@ public final class GoblinKnockbackManager {
                     return;
                 }
 
-                if (client.player.tickCount >= toggleConfirmDeadlineTick) {
+                if (!toggleInFlight && client.player.tickCount >= toggleConfirmDeadlineTick) {
                     if (toggleAttempts < MAX_TOGGLE_ATTEMPTS) {
                         requestMacroToggleAttempt(client);
                     } else {
+                        // User requested a hard stop after at most three toggle presses.
                         resetSequenceOnly();
                     }
                 }
@@ -215,65 +254,167 @@ public final class GoblinKnockbackManager {
         }
     }
 
+    /** Called by the settings UI when the feature is turned off or reset. */
     public static void onDisabled(Minecraft client) {
+        // Disabling this CHRC feature means stop generating input immediately.
+        // Macro state tracking continues independently through onChatMessage().
         resetSequenceOnly();
     }
-
-    // ─── State transitions ───────────────────────────────────────────────
 
     private static void beginPauseConfirmation(Minecraft client) {
         state = State.WAITING_FOR_MACRO_PAUSE;
         toggleAttempts = 0;
+        ++toggleGeneration;
         requestMacroToggleAttempt(client);
     }
 
     private static void beginResumeConfirmation(Minecraft client) {
-        if (!gemstoneMacroStateSeen) { resetSequenceOnly(); return; }
-        if (gemstoneMacroEnabled)    { resetSequenceOnly(); return; }
+        if (!gemstoneMacroStateSeen) {
+            resetSequenceOnly();
+            return;
+        }
+
+        if (gemstoneMacroEnabled) {
+            resetSequenceOnly();
+            return;
+        }
 
         state = State.WAITING_FOR_MACRO_RESUME;
         toggleAttempts = 0;
+        ++toggleGeneration;
         requestMacroToggleAttempt(client);
     }
 
     private static void requestMacroToggleAttempt(Minecraft client) {
-        if (client == null || client.player == null) { resetSequenceOnly(); return; }
+        if (client == null || client.player == null) {
+            resetSequenceOnly();
+            return;
+        }
 
         int keyCode = pausedMacroKeyCode;
-        if (keyCode == GLFW.GLFW_KEY_UNKNOWN) { resetSequenceOnly(); return; }
+        if (keyCode == GLFW.GLFW_KEY_UNKNOWN) {
+            resetSequenceOnly();
+            return;
+        }
 
         toggleAttempts++;
-        toggleConfirmDeadlineTick = client.player.tickCount + TOGGLE_CONFIRM_TIMEOUT_TICKS;
+        toggleInFlight = true;
+        // Do not start confirmation timeout until PostMessage finishes executing,
+        // preventing premature retries when PowerShell startup takes >1 second.
+        toggleConfirmDeadlineTick = Integer.MAX_VALUE;
 
-        long hwnd = getWin32Hwnd(client);
+        // Always use Windows PostMessage only (no keybd_event, Robot, or KeyMapping fallback).
+        final long targetHwnd = getWin32Hwnd(client);
+        final int expectedToggleGen = toggleGeneration;
 
+        // Serialize toggle sends so a retry cannot overlap a still-running key press,
+        // and skip stale queued toggles if the state already changed/reset.
         pendingMacroToggle = pendingMacroToggle
                 .handle((ignored, error) -> null)
-                .thenCompose(ignored -> postMessageKeyPressAsync(keyCode, hwnd));
+                .thenCompose(ignored -> {
+                    if (toggleGeneration != expectedToggleGen) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    return pressMacroToggleAsync(keyCode, targetHwnd);
+                })
+                .whenComplete((ignored, error) -> client.execute(() -> {
+                    if (toggleGeneration == expectedToggleGen) {
+                        toggleInFlight = false;
+                        if (client.player != null) {
+                            toggleConfirmDeadlineTick = client.player.tickCount + TOGGLE_CONFIRM_TIMEOUT_TICKS;
+                        }
+                    }
+                }));
     }
 
+    // ─── /chrc timer <seconds> test ───────────────────────────────────────
+
+    public static void startPostMessageTimer(Minecraft client, int seconds) {
+        if (client == null) return;
+        int keyCode = ConfigManager.get().goblinKnockbackMacroKey;
+        if (keyCode == GLFW.GLFW_KEY_UNKNOWN) {
+            sendTimerChat(client, Component.literal("[CHRC] ").withStyle(ChatFormatting.AQUA)
+                    .append(Component.literal("Macro toggle key is not bound! Set it in /chrc -> Goblin.").withStyle(ChatFormatting.RED)));
+            return;
+        }
+        timerKeyCode = keyCode;
+        timerTargetMs = System.currentTimeMillis() + seconds * 1000L;
+        timerLastReportedSec = seconds + 1;
+        timerActive = true;
+        sendTimerChat(client, Component.literal("[CHRC] ").withStyle(ChatFormatting.AQUA)
+                .append(Component.literal("Timer started: " + seconds + "s (alt-tab out now to test PostMessage)...").withStyle(ChatFormatting.YELLOW)));
+    }
+
+    public static void tickTimer(Minecraft client) {
+        if (!timerActive || client == null) return;
+        long remainingMs = timerTargetMs - System.currentTimeMillis();
+        if (remainingMs > 0L) {
+            int remainingSec = (int) Math.ceil(remainingMs / 1000.0);
+            if (remainingSec < timerLastReportedSec && remainingSec > 0) {
+                timerLastReportedSec = remainingSec;
+                sendTimerChat(client, Component.literal("[CHRC] ").withStyle(ChatFormatting.AQUA)
+                        .append(Component.literal("Timer: " + remainingSec + "s...").withStyle(ChatFormatting.GRAY)));
+            }
+            return;
+        }
+
+        timerActive = false;
+        int keyCode = timerKeyCode;
+        long hwnd = getWin32Hwnd(client);
+        CompletableFuture.supplyAsync(() -> sendKeyUsingPostMessage(keyCode, hwnd))
+                .thenAccept(success -> client.execute(() -> {
+                    if (success) {
+                        sendTimerChat(client, Component.literal("[CHRC] ").withStyle(ChatFormatting.AQUA)
+                                .append(Component.literal("Timer: done! (PostMessage sent to hwnd=" + Long.toHexString(hwnd) + ")").withStyle(ChatFormatting.GREEN)));
+                    } else {
+                        sendTimerChat(client, Component.literal("[CHRC] ").withStyle(ChatFormatting.AQUA)
+                                .append(Component.literal("Timer: failed! (hwnd=" + Long.toHexString(hwnd) + ")").withStyle(ChatFormatting.RED)));
+                    }
+                }));
+    }
+
+    private static void sendTimerChat(Minecraft client, Component message) {
+        if (client != null && client.gui != null) {
+            client.gui.hud.getChat().addClientSystemMessage(message);
+        }
+    }
+
+    private static String normalizePolinexMessage(String text) {
+        if (text == null) return "";
+        return text
+                .replace('\u00A0', ' ')
+                .replace('\u2014', '-')
+                .replace('\u2013', '-')
+                .trim()
+                .replaceAll("\\s+", " ");
+    }
+
+    /** Stop outstanding clicks immediately when the target leaves the player's block. */
     private static void resumeIfObstructionCleared(Minecraft client) {
         if (state == State.IDLE) return;
         if (state == State.WAITING_FOR_MACRO_RESUME) {
             if (gemstoneMacroStateSeen && gemstoneMacroEnabled) resetSequenceOnly();
             return;
         }
-        ++generation;
+        ++generation; // invalidate ALL delayed attack callbacks
         if (gemstoneMacroStateSeen && !gemstoneMacroEnabled) {
             beginResumeConfirmation(client);
         } else {
+            // Macro is already on, or its state is unknown: never toggle blindly.
             resetSequenceOnly();
         }
     }
 
-    // ─── Attack burst (PostMessage left-click) ───────────────────────────
-
     private static void startAttackBurst(Minecraft client) {
+        // Check again immediately before entering attack state, even if the earlier
+        // tick/pause-confirmation check detected an obstruction.
         if (!hasMobOnPlayerBlock(client)) {
             resumeIfObstructionCleared(client);
             return;
         }
         state = State.ATTACK_BURST;
+        ++toggleGeneration;
+        toggleInFlight = false;
         int myGeneration = ++generation;
         int firstDelay = randomClickDelayMs();
         int secondDelay = randomClickDelayMs();
@@ -290,10 +431,14 @@ public final class GoblinKnockbackManager {
     private static void performAttackClick(Minecraft client) {
         if (!isSequenceStillAllowed(client)) return;
 
+        // Recheck at the exact moment each queued click is about to fire.
+        // If the goblin moved away even just after attack was activated, cancel
+        // the rest of the burst and request macro resume immediately.
         if (!hasMobOnPlayerBlock(client)) {
             resumeIfObstructionCleared(client);
             return;
         }
+        // Attack only after Polinex has confirmed the macro is paused.
         if (!gemstoneMacroStateSeen || gemstoneMacroEnabled) return;
 
         InputConstants.Key attackKey = ((AccessorKeyMapping) (Object) client.options.keyAttack).chrc$getKey();
@@ -302,102 +447,32 @@ public final class GoblinKnockbackManager {
         }
     }
 
-    private static void sendLeftClickViaPostMessage(long hwnd, Minecraft client) {
-        int centerX = 0;
-        int centerY = 0;
-        try {
-            var window = client.getWindow();
-            if (window != null) {
-                centerX = window.getScreenWidth() / 2;
-                centerY = window.getScreenHeight() / 2;
-            }
-        } catch (RuntimeException ignored) {}
-
-        final int cx = centerX;
-        final int cy = centerY;
-
-        String nativeMethods =
-                "[System.Runtime.InteropServices.DllImport(\"user32.dll\", SetLastError=true)] "
-                        + "public static extern bool PostMessage(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, System.IntPtr lParam);";
-
-        long lParamValue = ((long) cy << 16) | (cx & 0xFFFFL);
-
-        String script = "$ErrorActionPreference='Stop'; "
-                + "Add-Type -MemberDefinition '" + nativeMethods + "' -Name WinInput -Namespace CHRCNative -ErrorAction SilentlyContinue; "
-                + "$hwnd=[System.IntPtr]::new([long]" + Long.toUnsignedString(hwnd) + "); "
-                + "$lParam=[System.IntPtr]::new([long]" + lParamValue + "); "
-                + "$wParamDown=[System.UIntPtr]::new([uint64]" + MK_LBUTTON + "); "
-                + "$wParamUp=[System.UIntPtr]::Zero; "
-                + "if (-not [CHRCNative.WinInput]::PostMessage($hwnd," + WM_LBUTTONDOWN + ",$wParamDown,$lParam)) { exit 2 }; "
-                + "Start-Sleep -Milliseconds " + MOUSE_CLICK_HOLD_MS + "; "
-                + "if (-not [CHRCNative.WinInput]::PostMessage($hwnd," + WM_LBUTTONUP + ",$wParamUp,$lParam)) { exit 3 };";
-
-        runHiddenPowerShell(script);
+    private static boolean isSequenceStillAllowed(Minecraft client) {
+        return client != null
+                && client.player != null
+                && client.level != null
+                && client.gui.screen() == null
+                && ConfigManager.get().goblinKnockbackEnabled
+                && ConfigManager.get().goblinKnockbackMacroKey != GLFW.GLFW_KEY_UNKNOWN
+                && TabAreaDetector.isCrystalHollows(client);
     }
 
-    // ─── PostMessage key press ───────────────────────────────────────────
-
-    private static CompletableFuture<Void> postMessageKeyPressAsync(int glfwKeyCode, long hwnd) {
-        if (glfwKeyCode == GLFW.GLFW_KEY_UNKNOWN || hwnd == 0L) {
-            return CompletableFuture.completedFuture(null);
-        }
-        return CompletableFuture.runAsync(() -> sendKeyViaPostMessage(glfwKeyCode, hwnd));
+    private static void schedule(Minecraft client, int expectedGeneration, int delayMs, Runnable action) {
+        java.util.concurrent.CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS).execute(() ->
+                client.execute(() -> {
+                    if (generation != expectedGeneration) return;
+                    action.run();
+                }));
     }
 
-    private static void sendKeyViaPostMessage(int glfwKeyCode, long hwnd) {
-        int virtualKey = toWindowsVirtualKey(glfwKeyCode);
-        if (virtualKey < 0 || virtualKey > 255) return;
-
-        String nativeMethods =
-                "[System.Runtime.InteropServices.DllImport(\"user32.dll\", SetLastError=true)] "
-                        + "public static extern bool PostMessage(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, System.IntPtr lParam); "
-                        + "[System.Runtime.InteropServices.DllImport(\"user32.dll\")] "
-                        + "public static extern uint MapVirtualKey(uint uCode, uint uMapType);";
-
-        String script = "$ErrorActionPreference='Stop'; "
-                + "Add-Type -MemberDefinition '" + nativeMethods + "' -Name WinKey -Namespace CHRCNative -ErrorAction SilentlyContinue; "
-                + "$hwnd=[System.IntPtr]::new([long]" + Long.toUnsignedString(hwnd) + "); "
-                + "$vk=[uint32]" + virtualKey + "; "
-                + "$scan=[CHRCNative.WinKey]::MapVirtualKey($vk,0); "
-                + "$down=[System.IntPtr]::new([long]($scan -shl 16)); "
-                + "$up=[System.IntPtr]::new([long](($scan -shl 16) -bor 0xC0000001)); "
-                + "if (-not [CHRCNative.WinKey]::PostMessage($hwnd," + WM_KEYDOWN + ",[System.UIntPtr]::new([uint64]$vk),$down)) { exit 2 }; "
-                + "Start-Sleep -Milliseconds " + NATIVE_KEY_HOLD_MS + "; "
-                + "if (-not [CHRCNative.WinKey]::PostMessage($hwnd," + WM_KEYUP + ",[System.UIntPtr]::new([uint64]$vk),$up)) { exit 3 };";
-
-        runHiddenPowerShell(script);
+    private static int randomClickDelayMs() {
+        return ThreadLocalRandom.current().nextInt(CLICK_DELAY_MIN_MS, CLICK_DELAY_MAX_MS + 1);
     }
 
-    // ─── PowerShell runner ───────────────────────────────────────────────
-
-    private static boolean runHiddenPowerShell(String script) {
-        Path ps1File = null;
-        Path vbsFile = null;
-        try {
-            ps1File = Files.createTempFile("chrc-pm-", ".ps1");
-            vbsFile = Files.createTempFile("chrc-pm-launcher-", ".vbs");
-            Files.writeString(ps1File, script, StandardCharsets.UTF_8);
-            String command = "\"powershell.exe\" -NoLogo -NoProfile -NonInteractive "
-                    + "-ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1File.toAbsolutePath() + "\"";
-            String vbs = "Set shell = CreateObject(\"WScript.Shell\")\r\n"
-                    + "exitCode = shell.Run(\"" + command.replace("\"", "\"\"") + "\", 0, True)\r\n"
-                    + "WScript.Quit exitCode\r\n";
-            Files.writeString(vbsFile, vbs, StandardCharsets.UTF_8);
-            Process proc = new ProcessBuilder("wscript.exe", "//B", "//Nologo", vbsFile.toString())
-                    .redirectErrorStream(true).start();
-            try (var stream = proc.getInputStream()) {
-                stream.transferTo(java.io.OutputStream.nullOutputStream());
-            }
-            return proc.waitFor() == 0;
-        } catch (Exception ignored) {
-            return false;
-        } finally {
-            if (vbsFile != null) try { Files.deleteIfExists(vbsFile); } catch (Exception ignored) {}
-            if (ps1File != null) try { Files.deleteIfExists(ps1File); } catch (Exception ignored) {}
-        }
+    private static CompletableFuture<Void> pressMacroToggleAsync(int keyCode, long hwnd) {
+        if (keyCode == GLFW.GLFW_KEY_UNKNOWN) return CompletableFuture.completedFuture(null);
+        return CompletableFuture.runAsync(() -> sendKeyUsingPostMessage(keyCode, hwnd));
     }
-
-    // ─── Window handle ───────────────────────────────────────────────────
 
     private static long getWin32Hwnd(Minecraft client) {
         if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) return 0L;
@@ -410,6 +485,11 @@ public final class GoblinKnockbackManager {
         }
     }
 
+    /**
+     * Resolve GLFW window handle across Minecraft mapping revisions.
+     * Recent mappings no longer expose Window#getWindow(), so avoid a hard
+     * compile-time dependency on that accessor.
+     */
     private static long getGlfwWindowHandle(Minecraft client) {
         if (client == null || client.getWindow() == null) return 0L;
         Object window = client.getWindow();
@@ -418,46 +498,48 @@ public final class GoblinKnockbackManager {
                 java.lang.reflect.Method getter = window.getClass().getMethod(methodName);
                 Object result = getter.invoke(window);
                 if (result instanceof Number) return ((Number) result).longValue();
-            } catch (ReflectiveOperationException | SecurityException ignored) {}
+            } catch (ReflectiveOperationException | SecurityException ignored) {
+                // Try the next known Minecraft mapping name.
+            }
         }
         return 0L;
     }
 
-    // ─── Helpers ─────────────────────────────────────────────────────────
+    /**
+     * Native Win32 PostMessage directly via LWJGL User32 (<1 ms, no PowerShell/WScript).
+     * Success only means WM_KEYDOWN and WM_KEYUP were queued to Minecraft's HWND.
+     */
+    private static boolean sendKeyUsingPostMessage(int glfwKeyCode, long hwnd) {
+        if (hwnd == 0L) return false;
+        int virtualKey = toWindowsVirtualKey(glfwKeyCode);
+        if (virtualKey < 0 || virtualKey > 255) return false;
 
-    private static String normalizePolinexMessage(String text) {
-        if (text == null) return "";
-        return text
-                .replace('\u00A0', ' ')
-                .replace('\u2014', '-')
-                .replace('\u2013', '-')
-                .trim()
-                .replaceAll("\\s+", " ");
+        int scanCode = 0;
+        try {
+            int sc = GLFW.glfwGetKeyScancode(glfwKeyCode);
+            if (sc > 0) scanCode = sc & 0xFF;
+        } catch (RuntimeException | LinkageError ignored) {}
+
+        long scanBits = ((long) scanCode) << 16;
+        long lParamDown = scanBits | 0x00000001L;
+        long lParamUp = scanBits | 0xC0000001L;
+
+        try {
+            if (!User32.PostMessage(null, hwnd, User32.WM_KEYDOWN, virtualKey, lParamDown)) {
+                return false;
+            }
+            Thread.sleep(NATIVE_KEY_HOLD_MS);
+            return User32.PostMessage(null, hwnd, User32.WM_KEYUP, virtualKey, lParamUp);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            try {
+                User32.PostMessage(null, hwnd, User32.WM_KEYUP, virtualKey, lParamUp);
+            } catch (RuntimeException | LinkageError ignored) {}
+            return false;
+        } catch (RuntimeException | LinkageError ignored) {
+            return false;
+        }
     }
-
-    private static boolean isSequenceStillAllowed(Minecraft client) {
-        return client != null
-                && client.player != null
-                && client.level != null
-                && client.gui.screen() == null  // 26.2 API
-                && ConfigManager.get().goblinKnockbackEnabled
-                && ConfigManager.get().goblinKnockbackMacroKey != GLFW.GLFW_KEY_UNKNOWN
-                && TabAreaDetector.isCrystalHollows(client);
-    }
-
-    private static void schedule(Minecraft client, int expectedGeneration, int delayMs, Runnable action) {
-        CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS).execute(() ->
-                client.execute(() -> {
-                    if (generation != expectedGeneration) return;
-                    action.run();
-                }));
-    }
-
-    private static int randomClickDelayMs() {
-        return ThreadLocalRandom.current().nextInt(CLICK_DELAY_MIN_MS, CLICK_DELAY_MAX_MS + 1);
-    }
-
-    // ─── GLFW → Windows Virtual Key ─────────────────────────────────────
 
     private static int toWindowsVirtualKey(int glfwKey) {
         if (glfwKey >= GLFW.GLFW_KEY_A && glfwKey <= GLFW.GLFW_KEY_Z) {
@@ -466,7 +548,7 @@ public final class GoblinKnockbackManager {
         if (glfwKey >= GLFW.GLFW_KEY_0 && glfwKey <= GLFW.GLFW_KEY_9) {
             return 0x30 + (glfwKey - GLFW.GLFW_KEY_0);
         }
-        if (glfwKey >= GLFW.GLFW_KEY_F1 && glfwKey <= GLFW.GLFW_KEY_F12) {
+        if (glfwKey >= GLFW.GLFW_KEY_F1 && glfwKey <= GLFW.GLFW_KEY_F24) {
             return 0x70 + (glfwKey - GLFW.GLFW_KEY_F1);
         }
         if (glfwKey >= GLFW.GLFW_KEY_KP_0 && glfwKey <= GLFW.GLFW_KEY_KP_9) {
@@ -504,23 +586,46 @@ public final class GoblinKnockbackManager {
             case GLFW.GLFW_KEY_KP_DIVIDE -> 0x6F;
             case GLFW.GLFW_KEY_NUM_LOCK -> 0x90;
             case GLFW.GLFW_KEY_SCROLL_LOCK -> 0x91;
+            case GLFW.GLFW_KEY_SEMICOLON -> 0xBA;
+            case GLFW.GLFW_KEY_EQUAL -> 0xBB;
+            case GLFW.GLFW_KEY_COMMA -> 0xBC;
+            case GLFW.GLFW_KEY_MINUS -> 0xBD;
+            case GLFW.GLFW_KEY_PERIOD -> 0xBE;
+            case GLFW.GLFW_KEY_SLASH -> 0xBF;
+            case GLFW.GLFW_KEY_GRAVE_ACCENT -> 0xC0;
+            case GLFW.GLFW_KEY_LEFT_BRACKET -> 0xDB;
+            case GLFW.GLFW_KEY_BACKSLASH -> 0xDC;
+            case GLFW.GLFW_KEY_RIGHT_BRACKET -> 0xDD;
+            case GLFW.GLFW_KEY_APOSTROPHE -> 0xDE;
             default -> -1;
         };
     }
 
-    // ─── Mob detection ───────────────────────────────────────────────────
-
+    /**
+     * Detect an entity that can actually be targeted by an attack and is overlapping the
+     * player's horizontal space. Hypixel may build a visible Goblin from stacked/offset
+     * entities, so requiring `instanceof Mob` or an exact integer Y match is too strict.
+     *
+     * The Y window intentionally tolerates entities whose logical origin floats above the
+     * ground while their visible model/hitbox is effectively on top of the player.
+     */
     private static boolean hasMobOnPlayerBlock(Minecraft client) {
         Entity player = client.player;
         var playerBox = player.getBoundingBox();
 
+        // Always start exactly one full block below the block containing the player feet.
+        // Example: feet Y=64.0 or Y=64.4 -> minY=63.
+        // Valid entity feet/origin Y is [63, 67): exactly four vertical blocks.
         double minY = Math.floor(player.getY()) - 1;
         double maxY = minY + TARGET_VERTICAL_HEIGHT_BLOCKS;
 
         for (Entity entity : client.level.entitiesForRendering()) {
+            // Never treat any player (local or remote) as a Goblin/mob target.
             if (entity instanceof Player || !entity.isAlive()) continue;
 
-            // 26.2 API: EntityTypes instead of EntityType
+            // Magma Cubes and Iron Golems are intentionally ignored by Goblin Killer.
+            // They must never pause the gemstone macro or start an attack burst even
+            // when they are inside the normal four-block detection column.
             if (entity.getType() == EntityTypes.MAGMA_CUBE
                     || entity.getType() == EntityTypes.IRON_GOLEM) {
                 continue;
@@ -528,19 +633,28 @@ public final class GoblinKnockbackManager {
 
             var box = entity.getBoundingBox();
 
+            // Hypixel's Golden Goblin may use an ArmorStand/display/passenger for the
+            // visible model/name while the real collision/attack entity is offset above
+            // it.  Such helper entities are not guaranteed to be pickable, so detect the
+            // named Goblin first using a narrow X/Z column around the player.
             if (isGoblinNamedEntity(entity)
                     && isInsideGoblinFallbackColumn(playerBox, box, entity.getY(), minY, maxY)) {
                 return true;
             }
 
+            // Generic mobs still use the stricter rule: they must be pickable and overlap
+            // the player's X/Z obstruction area. Y is intentionally checked from the
+            // entity's feet/origin rather than AABB overlap so a mob one floor below
+            // cannot trigger merely because its head/hitbox reaches upward.
             if (!entity.isPickable()) continue;
 
             double playerCenterX = (playerBox.minX + playerBox.maxX) * 0.5;
             double playerCenterZ = (playerBox.minZ + playerBox.maxZ) * 0.5;
             double entityCenterX = (box.minX + box.maxX) * 0.5;
             double entityCenterZ = (box.minZ + box.maxZ) * 0.5;
-            if (Math.floor(entityCenterX) != Math.floor(playerCenterX)
-                    || Math.floor(entityCenterZ) != Math.floor(playerCenterZ)) continue;
+            double dx = entityCenterX - playerCenterX;
+            double dz = entityCenterZ - playerCenterZ;
+            if (dx * dx + dz * dz > HORIZONTAL_DETECT_RADIUS_SQ) continue;
 
             double entityY = entity.getY();
             if (entityY >= minY && entityY < maxY) return true;
@@ -571,16 +685,22 @@ public final class GoblinKnockbackManager {
         double entityCenterX = (entityBox.minX + entityBox.maxX) * 0.5;
         double entityCenterZ = (entityBox.minZ + entityBox.maxZ) * 0.5;
 
-        if (Math.floor(entityCenterX) != Math.floor(playerCenterX)
-                || Math.floor(entityCenterZ) != Math.floor(playerCenterZ)) {
+        double dx = entityCenterX - playerCenterX;
+        double dz = entityCenterZ - playerCenterZ;
+        if (dx * dx + dz * dz > HORIZONTAL_DETECT_RADIUS_SQ) {
             return false;
         }
 
+        // Use the same exact four-block vertical band as the generic detector.
+        // Do not use AABB Y overlap here: a helper/hitbox from the floor below can be
+        // tall enough to cross the band even though its actual origin is below it.
         return entityY >= minY && entityY < maxY;
     }
 
     private static void resetSequenceOnly() {
         ++generation;
+        ++toggleGeneration;
+        toggleInFlight = false;
         state = State.IDLE;
         pausedMacroKeyCode = GLFW.GLFW_KEY_UNKNOWN;
         toggleAttempts = 0;

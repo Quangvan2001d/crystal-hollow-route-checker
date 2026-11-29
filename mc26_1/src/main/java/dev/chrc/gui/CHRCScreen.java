@@ -512,8 +512,12 @@ public final class CHRCScreen extends Screen {
 
         if (ConfigManager.get().goblinKnockbackEnabled) {
             addRenderableOnly((graphics, mouseX, mouseY, delta) -> {
-                graphics.text(font, Component.literal("Input mode: PostMessage only (all key/click via Win32 PostMessage)").withStyle(ChatFormatting.DARK_AQUA),
+                graphics.text(font, Component.literal("Input mode: PostMessage only (macro toggle via Win32 PostMessage)").withStyle(ChatFormatting.DARK_AQUA),
                         contentLeft, top + 188, CommonColors.GRAY);
+                if (minecraft != null && minecraft.options.pauseOnLostFocus) {
+                    graphics.text(font, Component.literal("Warning: Pause on Lost Focus is ON — press F3+P so alt-tab works!").withStyle(ChatFormatting.YELLOW),
+                            contentLeft, top + 204, CommonColors.WHITE);
+                }
             });
         }
 

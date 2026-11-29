@@ -511,14 +511,14 @@ public final class CHRCScreen extends Screen {
                 .build());
 
         if (ConfigManager.get().goblinKnockbackEnabled) {
-            addRenderableWidget(Checkbox.builder(Component.literal("PostMessage Only (test mode)"), font)
-                    .selected(ConfigManager.get().goblinPostMessageOnly)
-                    .onValueChange((checkbox, checked) -> {
-                        ConfigManager.get().goblinPostMessageOnly = checked;
-                        ConfigManager.save();
-                    })
-                    .pos(contentLeft, top + 184)
-                    .build());
+            addRenderableOnly((graphics, mouseX, mouseY, delta) -> {
+                graphics.text(font, Component.literal("Input mode: PostMessage only (macro toggle via Win32 PostMessage)").withStyle(ChatFormatting.DARK_AQUA),
+                        contentLeft, top + 188, CommonColors.GRAY);
+                if (minecraft != null && minecraft.options.pauseOnLostFocus) {
+                    graphics.text(font, Component.literal("Warning: Pause on Lost Focus is ON — press F3+P so alt-tab works!").withStyle(ChatFormatting.YELLOW),
+                            contentLeft, top + 204, CommonColors.WHITE);
+                }
+            });
         }
 
         // The macro-key selector is intentionally hidden until Goblin Knockback is enabled.

@@ -1,5 +1,6 @@
 package dev.chrc;
 
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import dev.chrc.automation.GoblinKnockbackManager;
 import dev.chrc.config.ConfigManager;
 import dev.chrc.gui.CHRCScreen;
@@ -79,11 +80,20 @@ public final class CHRCClient implements ClientModInitializer {
                             sendClientMessage(client, Component.literal("[CHRC] ").withStyle(ChatFormatting.AQUA)
                                     .append(Component.literal("Route check stopped.").withStyle(ChatFormatting.YELLOW)));
                             return 1;
-                        }))));
+                        }))
+                        .then(ClientCommands.literal("timer")
+                                .then(ClientCommands.argument("seconds", IntegerArgumentType.integer(1, 300))
+                                        .executes(context -> {
+                                            Minecraft client = Minecraft.getInstance();
+                                            int seconds = IntegerArgumentType.getInteger(context, "seconds");
+                                            GoblinKnockbackManager.startPostMessageTimer(client, seconds);
+                                            return 1;
+                                        })))));
 
         ClientTickEvents.END_CLIENT_TICK.register(ChrcKeyBindings::tick);
         ClientTickEvents.END_CLIENT_TICK.register(FreecamManager::tick);
         ClientTickEvents.END_CLIENT_TICK.register(GoblinKnockbackManager::tick);
+        ClientTickEvents.END_CLIENT_TICK.register(GoblinKnockbackManager::tickTimer);
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             // Sync the visible target before the scanner can complete it in this tick.
             CurrentTargetWaypointRenderer.tick(client);
