@@ -10,3 +10,4 @@ rootProject.name = 'CHRC'
 
 include 'mc26_1'
 include 'mc26_2'
+include 'mc26_3'

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "chrc",
+  "version": "${version}",
+  "name": "Crystal Hollow Route Checker",
+  "description": "Client-side Crystal Hollows gemstone route checker with Skyblocker waypoint import.",
+  "authors": ["quangvan"],
+  "environment": "client",
+  "mixins": [
+    "chrc.mixins.json"
+  ],
+  "entrypoints": {
+    "client": [
+      "dev.chrc.CHRCClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "fabric-api": ">=0.167.0+26.3",
+    "minecraft": "~26.3",
+    "java": ">=25"
+  }
+}
+
