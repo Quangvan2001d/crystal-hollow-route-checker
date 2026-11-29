@@ -1,0 +1,37 @@
+# Gradle & Build outputs
+.gradle/
+build/
+**/build/
+out/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Minecraft / Fabric dev run & logs
+run/
+**/run/
+logs/
+*.log
+
+# IDE & Editor (IntelliJ, VS Code, Eclipse)
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.project
+.classpath
+.factorypath
+eclipse/
+
+# OS & Personal / Temp files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*.tmp
+*.bak
+*~
+.env
+.env.*
+*.local

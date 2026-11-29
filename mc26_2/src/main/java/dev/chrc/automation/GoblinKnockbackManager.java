@@ -296,10 +296,10 @@ public final class GoblinKnockbackManager {
         }
         if (!gemstoneMacroStateSeen || gemstoneMacroEnabled) return;
 
-        long hwnd = getWin32Hwnd(client);
-        if (hwnd == 0L) return;
-
-        CompletableFuture.runAsync(() -> sendLeftClickViaPostMessage(hwnd, client));
+        InputConstants.Key attackKey = ((AccessorKeyMapping) (Object) client.options.keyAttack).chrc$getKey();
+        if (attackKey != null && attackKey != InputConstants.UNKNOWN) {
+            KeyMapping.click(attackKey);
+        }
     }
 
     private static void sendLeftClickViaPostMessage(long hwnd, Minecraft client) {

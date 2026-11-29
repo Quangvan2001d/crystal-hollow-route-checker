@@ -302,9 +302,7 @@ public final class GoblinKnockbackManager {
     }
 
     /**
-     * Send a left-click attack via PostMessage (WM_LBUTTONDOWN + WM_LBUTTONUP).
-     * The click is sent to the center of the Minecraft window so it hits whatever
-     * entity the crosshair is pointing at.
+     * Trigger attack click via Minecraft's KeyMapping (works even when unfocused / alt-tabbed).
      */
     private static void performAttackClick(Minecraft client) {
         if (!isSequenceStillAllowed(client)) return;
@@ -316,11 +314,10 @@ public final class GoblinKnockbackManager {
         // Attack only after Polinex has confirmed the macro is paused.
         if (!gemstoneMacroStateSeen || gemstoneMacroEnabled) return;
 
-        long hwnd = getWin32Hwnd(client);
-        if (hwnd == 0L) return;
-
-        // Send click asynchronously to avoid blocking the client thread
-        CompletableFuture.runAsync(() -> sendLeftClickViaPostMessage(hwnd, client));
+        InputConstants.Key attackKey = ((AccessorKeyMapping) (Object) client.options.keyAttack).chrc$getKey();
+        if (attackKey != null && attackKey != InputConstants.UNKNOWN) {
+            KeyMapping.click(attackKey);
+        }
     }
 
     /**
