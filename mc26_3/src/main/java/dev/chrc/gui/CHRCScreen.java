@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.InputConstants;
 import dev.chrc.automation.GoblinKnockbackManager;
 import dev.chrc.config.ConfigManager;
 import dev.chrc.route.ChrcRoute;
+import dev.chrc.route.PolinexWaypointImporter;
 import dev.chrc.route.RouteManager;
 import dev.chrc.route.SkyblockerWaypointImporter;
 import dev.chrc.scanner.GemstoneType;
@@ -236,13 +237,15 @@ public final class CHRCScreen extends Screen {
 
         int buttonY = top + 18;
         addRenderableWidget(Button.builder(Component.literal("Import Waypoints"), button -> importWaypoints())
-                .pos(left + panelWidth - 330, buttonY).size(120, 20).build());
+                .pos(left + panelWidth - 387, buttonY).size(102, 20).build());
+        addRenderableWidget(Button.builder(Component.literal("Import Polinex"), button -> importPolinexWaypoints())
+                .pos(left + panelWidth - 281, buttonY).size(92, 20).build());
         addRenderableWidget(Button.builder(Component.literal("+ Add Waypoint"), button -> {
                     RouteManager.addWaypoint();
                     ScanManager.routeChanged();
                     refresh();
                 })
-                .pos(left + panelWidth - 205, buttonY).size(105, 20).build());
+                .pos(left + panelWidth - 185, buttonY).size(94, 20).build());
         addRenderableWidget(Button.builder(Component.literal("Start Check"), button -> {
                     ConfigManager.save();
                     RouteManager.save();
@@ -254,7 +257,7 @@ public final class CHRCScreen extends Screen {
                         statusColor = 0xFFFF5555;
                     }
                 })
-                .pos(left + panelWidth - 95, buttonY).size(82, 20).build());
+                .pos(left + panelWidth - 87, buttonY).size(74, 20).build());
 
         int listY = top + 48;
         int listHeight = Math.max(40, height - listY - FOOTER_HEIGHT - 14);
@@ -604,6 +607,22 @@ public final class CHRCScreen extends Screen {
         ScanManager.routeChanged();
         int count = result.route().waypoints.size();
         statusMessage = "Imported " + count + " Skyblocker waypoint" + (count == 1 ? "" : "s") + ".";
+        statusColor = 0xFF55FF55;
+        refresh();
+    }
+
+    private void importPolinexWaypoints() {
+        PolinexWaypointImporter.ImportResult result = PolinexWaypointImporter.fromClipboard(minecraft.keyboardHandler.getClipboard());
+        if (!result.success()) {
+            statusMessage = result.error();
+            statusColor = 0xFFFF5555;
+            return;
+        }
+
+        RouteManager.replace(result.route());
+        ScanManager.routeChanged();
+        int count = result.route().waypoints.size();
+        statusMessage = "Imported " + count + " Polinex waypoint" + (count == 1 ? "" : "s") + ".";
         statusColor = 0xFF55FF55;
         refresh();
     }
