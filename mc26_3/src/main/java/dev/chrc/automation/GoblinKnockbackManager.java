@@ -15,10 +15,12 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.player.Player;
-import org.lwjgl.sdl.SDLProperties;
+import org.lwjgl.sdl.SDLEvents;
+import org.lwjgl.sdl.SDLKeyboard;
 import org.lwjgl.sdl.SDLScancode;
 import org.lwjgl.sdl.SDLVideo;
-import org.lwjgl.system.windows.User32;
+import org.lwjgl.sdl.SDL_Event;
+import org.lwjgl.system.MemoryStack;
 
 /**
  * Temporarily pauses an externally-bound mining macro when a Crystal Hollows mob
@@ -304,8 +306,9 @@ public final class GoblinKnockbackManager {
         // preventing premature retries when PowerShell startup takes >1 second.
         toggleConfirmDeadlineTick = Integer.MAX_VALUE;
 
-        // Always use Windows PostMessage only (no keybd_event, Robot, or KeyMapping fallback).
-        final long targetHwnd = getWin32Hwnd(client);
+        // Always use SDL_PushEvent so key presses reach Minecraft even when alt-tabbed.
+        final int windowId = getSdlWindowId(client);
+        final int sdlKeycode = getSdlKeycode(keyCode);
         final int expectedToggleGen = toggleGeneration;
 
         // Serialize toggle sends so a retry cannot overlap a still-running key press,
@@ -316,7 +319,7 @@ public final class GoblinKnockbackManager {
                     if (toggleGeneration != expectedToggleGen) {
                         return CompletableFuture.completedFuture(null);
                     }
-                    return pressMacroToggleAsync(keyCode, targetHwnd);
+                    return pressMacroToggleAsync(keyCode, sdlKeycode, windowId);
                 })
                 .whenComplete((ignored, error) -> client.execute(() -> {
                     if (toggleGeneration == expectedToggleGen) {
@@ -361,15 +364,16 @@ public final class GoblinKnockbackManager {
 
         timerActive = false;
         int keyCode = timerKeyCode;
-        long hwnd = getWin32Hwnd(client);
-        CompletableFuture.supplyAsync(() -> sendKeyUsingPostMessage(keyCode, hwnd))
+        int windowId = getSdlWindowId(client);
+        int sdlKeycode = getSdlKeycode(keyCode);
+        CompletableFuture.supplyAsync(() -> sendKeyViaSdlEvent(keyCode, sdlKeycode, windowId))
                 .thenAccept(success -> client.execute(() -> {
                     if (success) {
                         sendTimerChat(client, Component.literal("[CHRC] ").withStyle(ChatFormatting.AQUA)
-                                .append(Component.literal("Timer: done! (PostMessage sent to hwnd=" + Long.toHexString(hwnd) + ")").withStyle(ChatFormatting.GREEN)));
+                                .append(Component.literal("Timer: done! (SDL_PushEvent sent to windowId=" + windowId + ")").withStyle(ChatFormatting.GREEN)));
                     } else {
                         sendTimerChat(client, Component.literal("[CHRC] ").withStyle(ChatFormatting.AQUA)
-                                .append(Component.literal("Timer: failed! (hwnd=" + Long.toHexString(hwnd) + ")").withStyle(ChatFormatting.RED)));
+                                .append(Component.literal("Timer: failed! (windowId=" + windowId + ")").withStyle(ChatFormatting.RED)));
                     }
                 }));
     }
@@ -470,49 +474,46 @@ public final class GoblinKnockbackManager {
         return ThreadLocalRandom.current().nextInt(CLICK_DELAY_MIN_MS, CLICK_DELAY_MAX_MS + 1);
     }
 
-    private static CompletableFuture<Void> pressMacroToggleAsync(int keyCode, long hwnd) {
-        if (keyCode == SDLScancode.SDL_SCANCODE_UNKNOWN) return CompletableFuture.completedFuture(null);
-        return CompletableFuture.runAsync(() -> sendKeyUsingPostMessage(keyCode, hwnd));
+    private static CompletableFuture<Void> pressMacroToggleAsync(int scancode, int keycode, int windowId) {
+        if (scancode == SDLScancode.SDL_SCANCODE_UNKNOWN) return CompletableFuture.completedFuture(null);
+        return CompletableFuture.runAsync(() -> sendKeyViaSdlEvent(scancode, keycode, windowId));
     }
 
-    private static long getWin32Hwnd(Minecraft client) {
-        if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) return 0L;
+    private static int getSdlWindowId(Minecraft client) {
         try {
-            if (client == null || client.getWindow() == null) return 0L;
+            if (client == null || client.getWindow() == null) return 0;
             long sdlWindow = client.getWindow().handle();
-            if (sdlWindow == 0L) return 0L;
-            int props = SDLVideo.SDL_GetWindowProperties(sdlWindow);
-            if (props == 0) return 0L;
-            return SDLProperties.SDL_GetPointerProperty(props, SDLVideo.SDL_PROP_WINDOW_WIN32_HWND_POINTER, 0L);
+            return sdlWindow == 0L ? 0 : SDLVideo.SDL_GetWindowID(sdlWindow);
         } catch (RuntimeException | LinkageError ignored) {
-            return 0L;
+            return 0;
+        }
+    }
+
+    private static int getSdlKeycode(int sdlScancode) {
+        if (sdlScancode == SDLScancode.SDL_SCANCODE_UNKNOWN) return 0;
+        try {
+            return SDLKeyboard.SDL_GetKeyFromScancode(sdlScancode, (short) 0, false);
+        } catch (RuntimeException | LinkageError ignored) {
+            return 0;
         }
     }
 
     /**
-     * Native Win32 PostMessage directly via LWJGL User32 (<1 ms, no PowerShell/WScript).
-     * Success only means WM_KEYDOWN and WM_KEYUP were queued to Minecraft's HWND.
+     * Push SDL_EVENT_KEY_DOWN / SDL_EVENT_KEY_UP directly into SDL3's event queue.
+     * Unlike Win32 PostMessage(WM_KEYDOWN), SDL_PushEvent is not dropped when the
+     * Minecraft window is unfocused / alt-tabbed.
      */
-    private static boolean sendKeyUsingPostMessage(int sdlScancode, long hwnd) {
-        if (hwnd == 0L) return false;
-        int virtualKey = toWindowsVirtualKey(sdlScancode);
-        if (virtualKey < 0 || virtualKey > 255) return false;
-
-        // shortcut: scanCode is 0 because LWJGL User32 does not expose MapVirtualKey;
-        // add a Win32 MapVirtualKey binding if any target macro inspects lParam scan bits.
-        long lParamDown = 0x00000001L;
-        long lParamUp = 0xC0000001L;
+    private static boolean sendKeyViaSdlEvent(int sdlScancode, int sdlKeycode, int windowId) {
+        if (windowId == 0 || sdlScancode == SDLScancode.SDL_SCANCODE_UNKNOWN) return false;
 
         try {
-            if (!User32.PostMessage(null, hwnd, User32.WM_KEYDOWN, virtualKey, lParamDown)) {
-                return false;
-            }
+            if (!pushSdlKeyEvent(windowId, sdlScancode, sdlKeycode, true)) return false;
             Thread.sleep(NATIVE_KEY_HOLD_MS);
-            return User32.PostMessage(null, hwnd, User32.WM_KEYUP, virtualKey, lParamUp);
+            return pushSdlKeyEvent(windowId, sdlScancode, sdlKeycode, false);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             try {
-                User32.PostMessage(null, hwnd, User32.WM_KEYUP, virtualKey, lParamUp);
+                pushSdlKeyEvent(windowId, sdlScancode, sdlKeycode, false);
             } catch (RuntimeException | LinkageError ignored) {}
             return false;
         } catch (RuntimeException | LinkageError ignored) {
@@ -520,73 +521,19 @@ public final class GoblinKnockbackManager {
         }
     }
 
-    private static int toWindowsVirtualKey(int sdlScancode) {
-        if (sdlScancode >= InputConstants.KEY_A && sdlScancode <= InputConstants.KEY_Z) {
-            return 0x41 + (sdlScancode - InputConstants.KEY_A);
+    private static boolean pushSdlKeyEvent(int windowId, int scancode, int keycode, boolean down) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            SDL_Event event = SDL_Event.calloc(stack);
+            event.type(down ? SDLEvents.SDL_EVENT_KEY_DOWN : SDLEvents.SDL_EVENT_KEY_UP);
+            event.key()
+                    .windowID(windowId)
+                    .scancode(scancode)
+                    .key(keycode)
+                    .mod((short) 0)
+                    .down(down)
+                    .repeat(false);
+            return SDLEvents.SDL_PushEvent(event);
         }
-        if (sdlScancode >= InputConstants.KEY_1 && sdlScancode <= InputConstants.KEY_9) {
-            return 0x31 + (sdlScancode - InputConstants.KEY_1);
-        }
-        if (sdlScancode == InputConstants.KEY_0) {
-            return 0x30;
-        }
-        if (sdlScancode >= InputConstants.KEY_F1 && sdlScancode <= InputConstants.KEY_F12) {
-            return 0x70 + (sdlScancode - InputConstants.KEY_F1);
-        }
-        if (sdlScancode >= InputConstants.KEY_F13 && sdlScancode <= InputConstants.KEY_F24) {
-            return 0x7C + (sdlScancode - InputConstants.KEY_F13);
-        }
-        if (sdlScancode >= InputConstants.KEY_NUMPAD1 && sdlScancode <= InputConstants.KEY_NUMPAD9) {
-            return 0x61 + (sdlScancode - InputConstants.KEY_NUMPAD1);
-        }
-        if (sdlScancode == InputConstants.KEY_NUMPAD0) {
-            return 0x60;
-        }
-
-        return switch (sdlScancode) {
-            case InputConstants.KEY_BACKSPACE -> 0x08;
-            case InputConstants.KEY_TAB -> 0x09;
-            case InputConstants.KEY_RETURN, InputConstants.KEY_NUMPADENTER -> 0x0D;
-            case InputConstants.KEY_LSHIFT, InputConstants.KEY_RSHIFT -> 0x10;
-            case InputConstants.KEY_LCONTROL, InputConstants.KEY_RCONTROL -> 0x11;
-            case InputConstants.KEY_LALT, InputConstants.KEY_RALT -> 0x12;
-            case InputConstants.KEY_PAUSE -> 0x13;
-            case InputConstants.KEY_CAPSLOCK -> 0x14;
-            case InputConstants.KEY_ESCAPE -> 0x1B;
-            case InputConstants.KEY_SPACE -> 0x20;
-            case InputConstants.KEY_PAGEUP -> 0x21;
-            case InputConstants.KEY_PAGEDOWN -> 0x22;
-            case InputConstants.KEY_END -> 0x23;
-            case InputConstants.KEY_HOME -> 0x24;
-            case InputConstants.KEY_LEFT -> 0x25;
-            case InputConstants.KEY_UP -> 0x26;
-            case InputConstants.KEY_RIGHT -> 0x27;
-            case InputConstants.KEY_DOWN -> 0x28;
-            case InputConstants.KEY_PRINTSCREEN -> 0x2C;
-            case InputConstants.KEY_INSERT -> 0x2D;
-            case InputConstants.KEY_DELETE -> 0x2E;
-            case InputConstants.KEY_LGUI, InputConstants.KEY_RGUI -> 0x5B;
-            case SDLScancode.SDL_SCANCODE_APPLICATION, SDLScancode.SDL_SCANCODE_MENU -> 0x5D;
-            case InputConstants.KEY_MULTIPLY -> 0x6A;
-            case InputConstants.KEY_ADD -> 0x6B;
-            case SDLScancode.SDL_SCANCODE_KP_MINUS -> 0x6D;
-            case SDLScancode.SDL_SCANCODE_KP_PERIOD -> 0x6E;
-            case SDLScancode.SDL_SCANCODE_KP_DIVIDE -> 0x6F;
-            case InputConstants.KEY_NUMLOCK -> 0x90;
-            case InputConstants.KEY_SCROLLLOCK -> 0x91;
-            case InputConstants.KEY_SEMICOLON -> 0xBA;
-            case InputConstants.KEY_EQUALS -> 0xBB;
-            case InputConstants.KEY_COMMA -> 0xBC;
-            case InputConstants.KEY_MINUS -> 0xBD;
-            case InputConstants.KEY_PERIOD -> 0xBE;
-            case InputConstants.KEY_SLASH -> 0xBF;
-            case InputConstants.KEY_GRAVE -> 0xC0;
-            case InputConstants.KEY_LBRACKET -> 0xDB;
-            case InputConstants.KEY_BACKSLASH -> 0xDC;
-            case InputConstants.KEY_RBRACKET -> 0xDD;
-            case InputConstants.KEY_APOSTROPHE -> 0xDE;
-            default -> -1;
-        };
     }
 
     /**
