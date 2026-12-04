@@ -492,8 +492,8 @@ public final class CHRCScreen extends Screen {
 
             if (ConfigManager.get().goblinKnockbackEnabled) {
                 graphics.text(font, Component.literal("Macro toggle key"), contentLeft, top + 100, CommonColors.LIGHT_GRAY);
-                graphics.text(font, Component.literal("When triggered: toggle macro off → 2 attack clicks (180–220 ms apart) → recheck."), contentLeft, top + 138, CommonColors.GRAY);
-                graphics.text(font, Component.literal("If the mob is gone, the macro toggle key is pressed once to resume."), contentLeft, top + 154, CommonColors.GRAY);
+                graphics.text(font, Component.literal("When triggered: toggle macro off → 2 attack clicks (180–220 ms apart) → recheck."), contentLeft, top + 168, CommonColors.GRAY);
+                graphics.text(font, Component.literal("If the mob is gone, the macro toggle key is pressed once to resume."), contentLeft, top + 182, CommonColors.GRAY);
             } else {
                 graphics.text(font, Component.literal("OFF by default. Macro key is Not Bound by default."), contentLeft, top + 100, CommonColors.GRAY);
             }
@@ -516,10 +516,10 @@ public final class CHRCScreen extends Screen {
         if (ConfigManager.get().goblinKnockbackEnabled) {
             addRenderableOnly((graphics, mouseX, mouseY, delta) -> {
                 graphics.text(font, Component.literal("Input mode: PostMessage only (macro toggle via Win32 PostMessage)").withStyle(ChatFormatting.DARK_AQUA),
-                        contentLeft, top + 188, CommonColors.GRAY);
+                        contentLeft, top + 198, CommonColors.GRAY);
                 if (minecraft != null && minecraft.options.pauseOnLostFocus) {
                     graphics.text(font, Component.literal("Warning: Pause on Lost Focus is ON — press F3+P so alt-tab works!").withStyle(ChatFormatting.YELLOW),
-                            contentLeft, top + 204, CommonColors.WHITE);
+                            contentLeft, top + 212, CommonColors.WHITE);
                 }
             });
         }
@@ -540,7 +540,42 @@ public final class CHRCScreen extends Screen {
                         rebuildWidgets();
                     })
                     .pos(contentLeft + 278, top + 94).size(70, 20).build());
+
+            addRenderableOnly((graphics, mouseX, mouseY, delta) -> {
+                graphics.text(font, Component.literal("Scan radius (0.1-16)"), contentLeft, top + 124, CommonColors.LIGHT_GRAY);
+                graphics.text(font, Component.literal("Height (1-16)"), contentLeft + 190, top + 124, CommonColors.LIGHT_GRAY);
+            });
+            addRenderableWidget(goblinScanBox(contentLeft + 120, top + 118, "Scan radius",
+                    ConfigManager.get().goblinScanRadius, 0.1, 16.0, value -> ConfigManager.get().goblinScanRadius = value));
+            addRenderableWidget(goblinScanBox(contentLeft + 258, top + 118, "Height",
+                    ConfigManager.get().goblinScanHeight, 1.0, 16.0, value -> ConfigManager.get().goblinScanHeight = value));
+            addRenderableWidget(Checkbox.builder(Component.literal("Show scan range"), font)
+                    .selected(ConfigManager.get().goblinShowScanRange)
+                    .onValueChange((checkbox, checked) -> {
+                        ConfigManager.get().goblinShowScanRange = checked;
+                        ConfigManager.save();
+                    })
+                    .pos(contentLeft, top + 142)
+                    .build());
         }
+    }
+
+    private EditBox goblinScanBox(int x, int y, String label, double value, double min, double max,
+                                  java.util.function.DoubleConsumer setter) {
+        EditBox box = new EditBox(font, 60, 20, Component.literal(label));
+        box.setPosition(x, y);
+        box.setValue(formatFreecamSpeed((float) value));
+        box.setResponder(text -> {
+            try {
+                double parsed = Double.parseDouble(text);
+                if (!Double.isFinite(parsed) || parsed < min || parsed > max) return;
+                setter.accept(parsed);
+                ConfigManager.save();
+            } catch (NumberFormatException ignored) {
+                // Intermediate edit state; keep the last valid saved value.
+            }
+        });
+        return box;
     }
 
     private String goblinMacroKeyDisplayName() {

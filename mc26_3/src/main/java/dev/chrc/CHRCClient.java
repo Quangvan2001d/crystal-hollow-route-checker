@@ -94,6 +94,7 @@ public final class CHRCClient implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(FreecamManager::tick);
         ClientTickEvents.END_CLIENT_TICK.register(GoblinKnockbackManager::tick);
         ClientTickEvents.END_CLIENT_TICK.register(GoblinKnockbackManager::tickTimer);
+        ClientTickEvents.END_CLIENT_TICK.register(GoblinKnockbackManager::emitScanRangeGizmo);
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             // Sync the visible target before the scanner can complete it in this tick.
             CurrentTargetWaypointRenderer.tick(client);

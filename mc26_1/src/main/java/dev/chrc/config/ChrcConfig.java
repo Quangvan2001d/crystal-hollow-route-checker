@@ -27,6 +27,11 @@ public final class ChrcConfig {
     // GLFW keyboard key code; -1 is GLFW_KEY_UNKNOWN / Not Bound.
     public int goblinKnockbackMacroKey = -1;
 
+    // Goblin scan cylinder around the player: X/Z radius and height in blocks.
+    public double goblinScanRadius = 1.0;
+    public double goblinScanHeight = 4.0;
+    public boolean goblinShowScanRange = false;
+
     public List<GemstoneType> selectedGemstones = new ArrayList<>(List.of(GemstoneType.RUBY));
 
     // In-game table that shows route waypoints whose center chunk is not loaded yet.
@@ -43,6 +48,10 @@ public final class ChrcConfig {
         if (!Float.isFinite(freecamSpeed)) freecamSpeed = 0.45f;
         freecamSpeed = Math.clamp(freecamSpeed, 0.05f, 5.0f);
         if (goblinKnockbackMacroKey < -1 || goblinKnockbackMacroKey > 348) goblinKnockbackMacroKey = -1;
+        if (!Double.isFinite(goblinScanRadius)) goblinScanRadius = 1.0;
+        goblinScanRadius = Math.clamp(goblinScanRadius, 0.1, 16.0);
+        if (!Double.isFinite(goblinScanHeight)) goblinScanHeight = 4.0;
+        goblinScanHeight = Math.clamp(goblinScanHeight, 1.0, 16.0);
         if (selectedGemstones == null) selectedGemstones = new ArrayList<>();
         selectedGemstones = new ArrayList<>(new LinkedHashSet<>(selectedGemstones));
         if (selectedGemstones.isEmpty()) selectedGemstones.add(GemstoneType.RUBY);

@@ -37,11 +37,7 @@ public final class GoblinKnockbackManager {
     // Vertical detection starts at the block immediately below the player's feet and
     // extends upward for exactly four blocks. Using the entity's feet/origin Y prevents
     // a tall mob on the floor below from being counted just because its AABB reaches up.
-    private static final double TARGET_VERTICAL_HEIGHT_BLOCKS = 4.0;
-    // Center-to-center XZ distance: 1.0 block around the player (avoids block-edge misses
-    // without triggering on mobs standing further away).
-    private static final double HORIZONTAL_DETECT_RADIUS = 1.0;
-    private static final double HORIZONTAL_DETECT_RADIUS_SQ = HORIZONTAL_DETECT_RADIUS * HORIZONTAL_DETECT_RADIUS;
+    // Scan cylinder size comes from config: goblinScanRadius (X/Z) and goblinScanHeight (Y).
 
     // Golden Goblins on Hypixel can be built from multiple stacked/custom entities.
     // The named-entity fallback must stay inside the player's CURRENT X/Z block.
@@ -617,7 +613,8 @@ public final class GoblinKnockbackManager {
         // Example: feet Y=64.0 or Y=64.4 -> minY=63.
         // Valid entity feet/origin Y is [63, 67): exactly four vertical blocks.
         double minY = Math.floor(player.getY()) - 1;
-        double maxY = minY + TARGET_VERTICAL_HEIGHT_BLOCKS;
+        double maxY = minY + ConfigManager.get().goblinScanHeight;
+        double radiusSq = ConfigManager.get().goblinScanRadius * ConfigManager.get().goblinScanRadius;
 
         for (Entity entity : client.level.entitiesForRendering()) {
             // Never treat any player (local or remote) as a Goblin/mob target.
@@ -654,12 +651,44 @@ public final class GoblinKnockbackManager {
             double entityCenterZ = (box.minZ + box.maxZ) * 0.5;
             double dx = entityCenterX - playerCenterX;
             double dz = entityCenterZ - playerCenterZ;
-            if (dx * dx + dz * dz > HORIZONTAL_DETECT_RADIUS_SQ) continue;
+            if (dx * dx + dz * dz > radiusSq) continue;
 
             double entityY = entity.getY();
             if (entityY >= minY && entityY < maxY) return true;
         }
         return false;
+    }
+
+    /** Draws the goblin scan cylinder around the player when "Show scan range" is on. */
+    public static void emitScanRangeGizmo(Minecraft client) {
+        if (client == null || client.player == null || client.level == null) return;
+        var config = ConfigManager.get();
+        if (!config.goblinKnockbackEnabled || !config.goblinShowScanRange) return;
+
+        Entity player = client.player;
+        double x = player.getX();
+        double z = player.getZ();
+        double minY = Math.floor(player.getY()) - 1; // same band as hasMobOnPlayerBlock
+        double maxY = minY + config.goblinScanHeight;
+        float radius = (float) config.goblinScanRadius;
+        int color = 0xFFFFAA00;
+        // shortcut: per-tick gizmo follows the player at 20 Hz (lags up to 1 tick while moving); move to a per-frame render hook if it looks jumpy.
+        try {
+            var style = net.minecraft.gizmos.GizmoStyle.stroke(color);
+            net.minecraft.gizmos.Gizmos.circle(new net.minecraft.world.phys.Vec3(x, minY, z), radius, style);
+            net.minecraft.gizmos.Gizmos.circle(new net.minecraft.world.phys.Vec3(x, maxY, z), radius, style);
+            for (int i = 0; i < 4; i++) {
+                double angle = i * Math.PI / 2;
+                double dx = Math.cos(angle) * radius;
+                double dz = Math.sin(angle) * radius;
+                net.minecraft.gizmos.Gizmos.line(
+                        new net.minecraft.world.phys.Vec3(x + dx, minY, z + dz),
+                        new net.minecraft.world.phys.Vec3(x + dx, maxY, z + dz),
+                        color);
+            }
+        } catch (IllegalStateException ignored) {
+            // No GizmoCollector on this call path; skip the overlay instead of crashing.
+        }
     }
 
     private static boolean isGoblinNamedEntity(Entity entity) {
@@ -687,7 +716,8 @@ public final class GoblinKnockbackManager {
 
         double dx = entityCenterX - playerCenterX;
         double dz = entityCenterZ - playerCenterZ;
-        if (dx * dx + dz * dz > HORIZONTAL_DETECT_RADIUS_SQ) {
+        double radius = ConfigManager.get().goblinScanRadius;
+        if (dx * dx + dz * dz > radius * radius) {
             return false;
         }
 
